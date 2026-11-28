@@ -14,7 +14,7 @@ One Cloudflare Worker, `worker.js`, with no build step:
   the commands waiting for an answer.
 - **`/mcp/<MCP_KEY>`** is the MCP server (JSON-RPC over POST). Add it as a custom connector. Tools: `list_devices`,
   `device_info`, `run_js`, `snapshot`, `click`, `type`, `screenshot` (html2canvas), `set_html`, `open_url`,
-  `reload`, `say`, `get_logs`.
+  `reload`, `say`, `status`, `get_logs`.
 - **`/run.js`** serves `run_js` code as a script, for pages whose CSP blocks eval.
 - **Everything else** mirrors `MIRROR_ORIGIN` (optional) with the agent injected, so your own site runs top-level
   on the relay's origin with the relay attached. That's the way to test a real app, not just a page in the iframe:
@@ -41,4 +41,9 @@ Then add `https://phone-relay.<you>.workers.dev/mcp/<MCP_KEY>` as a connector. O
   page key can connect a tab or run code through `/run.js`.
 - If the phone locks or Safari goes to the background, the tab goes offline until it's in front again. iOS also
   kills tabs that use too much memory. `get_logs` flags a reload that wasn't asked for.
-- `say` puts a card over the page. Replies come back in `get_logs` with `src: "user"`.
+- `say` puts a card over the page. `status` sets a progress strip (step n of m, keep this tab open, done) that stays
+  up without blocking the page.
+- The page has a **Message Claude** button while it's connected. The relay can't wake an idle session, so messages
+  (and `say` replies) wait at the relay and get attached to Claude's next tool result, whatever the tool. The phone
+  shows when each one was delivered. They're also logged with `src: "user"`.
+- `node test.mjs` checks the status and message logic.

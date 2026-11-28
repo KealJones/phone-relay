@@ -1,7 +1,7 @@
 
 const json = (o, s = 200, h = {}) => new Response(JSON.stringify(o), { status: s, headers: { 'content-type': 'application/json', ...h } });
 
-const INSTRUCTIONS = "Drives a real browser tab on a phone (mobile Safari) through a relay. The phone opens the harness page, which has a full-screen 'stage' iframe. Typical flow: list_devices -> set_html (write a test page) or open_url -> run_js / snapshot / click / type / screenshot -> get_logs. run_js code is the body of an async function; `return` a JSON-able value. You see snapshots, not live video. If the phone locks or Safari is backgrounded the device goes offline until it is foregrounded again. An unexpected page reload after heavy work usually means iOS killed the tab for memory; get_logs flags it.";
+const INSTRUCTIONS = "Drives a real browser tab on a phone (mobile Safari) through a relay. The phone opens the harness page, which has a full-screen 'stage' iframe. Typical flow: list_devices -> set_html (write a test page) or open_url -> run_js / snapshot / click / type / screenshot -> get_logs. run_js code is the body of an async function; `return` a JSON-able value. You see snapshots, not live video. If the phone locks or Safari is backgrounded the device goes offline until it is foregrounded again. An unexpected page reload after heavy work usually means iOS killed the tab for memory; get_logs flags it. Every session: call status when you start (what you are doing, step 1 of N), again after each step, and with done:true when you finish, so the person knows whether to keep the tab open. Talk to them with say. They can also message you any time with the Message Claude button on the phone; the relay cannot wake you, so their messages are attached to your next tool result, whatever the tool, marked as a message from the person. Read and answer them (say). To wait for one, call get_logs every few seconds.";
 
 const DEV = { type: 'string', description: 'Device id or name from list_devices. Defaults to the most recently active online device.' };
 const TGT = { type: 'string', enum: ['auto', 'page', 'frame'], description: '"frame" = the stage iframe (content from set_html/open_url); "page" = the host page itself. "auto" (default) = frame if it holds a same-origin document, else page.' };
@@ -18,7 +18,8 @@ const TOOLS = [
   { name: 'set_html', description: 'Load an HTML document you write into the stage iframe (srcdoc, same-origin, so run_js/snapshot can reach it). Console output and errors from it are captured from the first line. Use it to build test pages (WebGPU, wasm, model loading, layout).', inputSchema: { type: 'object', properties: { html: { type: 'string' }, wait_ms: { type: 'number', description: 'Max wait for load (default 15000)' }, device: DEV, timeout_ms: TMO }, required: ['html'] } },
   { name: 'open_url', description: 'Load a URL in the stage iframe. Cross-origin pages are visible on the phone but not readable (and many sites refuse framing). top:true navigates the whole tab instead, which drops the connection unless the destination also loads agent.js.', inputSchema: { type: 'object', properties: { url: { type: 'string' }, top: { type: 'boolean' }, wait_ms: { type: 'number' }, device: DEV, timeout_ms: TMO }, required: ['url'] } },
   { name: 'reload', description: 'Reload the phone tab (it reconnects on its own in a few seconds).', inputSchema: { type: 'object', properties: { device: DEV } } },
-  { name: 'say', description: 'Show a message card over the phone page (the person keeps the tab in front, so this is how to talk to them mid-test). Optional quick-reply buttons; they can also type a reply. Replies arrive in get_logs with src "user".', inputSchema: { type: 'object', properties: { text: { type: 'string' }, buttons: { type: 'array', items: { type: 'string' } }, device: DEV, timeout_ms: TMO }, required: ['text'] } },
+  { name: 'say', description: 'Show a message card over the phone page (the person keeps the tab in front, so this is how to talk to them mid-test). Optional quick-reply buttons; they can also type a reply. Replies are attached to your next tool result (and also land in get_logs with src "user").', inputSchema: { type: 'object', properties: { text: { type: 'string' }, buttons: { type: 'array', items: { type: 'string' } }, device: DEV, timeout_ms: TMO }, required: ['text'] } },
+  { name: 'status', description: 'Set the progress strip on the phone page: what you are doing now, step n of m (or percent), and whether to keep the tab open. It stays on screen without blocking the page until you change it. Call it when you start, after each step, and with done:true at the end. Works with no phone connected (shown when one connects).', inputSchema: { type: 'object', properties: { text: { type: 'string', description: 'Current step, short, e.g. "Loading the model"' }, step: { type: 'number' }, steps: { type: 'number', description: 'Total steps' }, percent: { type: 'number', description: '0-100, instead of step/steps' }, keep_open: { type: 'boolean', description: 'Show "keep this tab open" (default true until done)' }, done: { type: 'boolean', description: 'Finished: shows "done, you can close this tab"' }, clear: { type: 'boolean', description: 'Remove the strip' } } } },
   { name: 'get_logs', description: 'Console output, uncaught errors, rejections and lifecycle notes captured on the phone (page and stage). Use `since` with the returned lastSeq to get only new entries.', inputSchema: { type: 'object', properties: { since: { type: 'number' }, limit: { type: 'number', description: 'default 200' }, clear: { type: 'boolean' }, device: DEV } } },
 ];
 const FORWARD = new Set(['say', 'device_info', 'run_js', 'snapshot', 'click', 'type', 'screenshot', 'set_html', 'open_url', 'reload']);
@@ -27,7 +28,7 @@ async function rpc(m, hub) {
   if (m == null || m.id === undefined || m.id === null) return null;
   const ok = result => ({ jsonrpc: '2.0', id: m.id, result });
   switch (m.method) {
-    case 'initialize': return ok({ protocolVersion: (m.params && m.params.protocolVersion) || '2025-06-18', capabilities: { tools: { listChanged: false } }, serverInfo: { name: 'phone-relay', version: '1.0.0' }, instructions: INSTRUCTIONS });
+    case 'initialize': return ok({ protocolVersion: (m.params && m.params.protocolVersion) || '2025-06-18', capabilities: { tools: { listChanged: false } }, serverInfo: { name: 'phone-relay', version: '1.1.0' }, instructions: INSTRUCTIONS });
     case 'ping': return ok({});
     case 'tools/list': return ok({ tools: TOOLS });
     case 'resources/list': return ok({ resources: [] });
@@ -115,6 +116,7 @@ function agentMain() {
 
   let badge;
   function status(s) {
+    online = s === 'online'; render();
     if (window.__prStatus) return window.__prStatus(s, NAME);
     if (!badge) { badge = document.createElement('div'); badge.style.cssText = 'position:fixed;right:8px;bottom:8px;width:10px;height:10px;border-radius:50%;z-index:2147483647;pointer-events:none;box-shadow:0 0 0 2px rgba(0,0,0,.25)'; (document.body || document.documentElement).appendChild(badge); }
     badge.style.background = s === 'online' ? '#2ecc71' : s === 'connecting' ? '#f1c40f' : '#e74c3c';
@@ -251,7 +253,7 @@ function agentMain() {
     const row = document.createElement('div');
     row.style.cssText = 'display:flex;gap:6px;margin-top:8px;flex-wrap:wrap;align-items:center';
     const bs = 'font:inherit;padding:6px 12px;border-radius:10px;border:0;background:#4f7cff;color:#fff';
-    const reply = (v) => { push('info', 'user', [v]); card.remove(); };
+    const reply = (v) => { sendMsg(v, 'say'); card.remove(); };
     for (const b of (buttons || [])) { const x = document.createElement('button'); x.textContent = b; x.style.cssText = bs; x.onclick = () => reply(b); row.appendChild(x); }
     const inp = document.createElement('input');
     inp.placeholder = 'Reply to Claude…';
@@ -268,8 +270,80 @@ function agentMain() {
     try { navigator.vibrate && navigator.vibrate(80); } catch (e) {}
   }
   window.__prSay = say;
+
+  // Dock: progress strip set by the status tool, plus a Message Claude box. Messages queue at the relay and ride along
+  // with Claude's next tool call (the relay can't wake an idle session).
+  let dock = null, D = {}, online = false, mini = false, cur = null, harness = false;
+  const sent = [];
+  const mk = (tag, css, txt) => { const e = document.createElement(tag); if (css) e.style.cssText = css; if (txt) e.textContent = txt; return e; };
+  function ui() {
+    if (dock && dock.isConnected) return;
+    const bar = document.getElementById('bar'); harness = !!(window.__prStatus && bar);
+    const bs = 'font:inherit;padding:5px 10px;border-radius:10px;border:0;background:#4f7cff;color:#fff;flex:none';
+    dock = mk('div', (harness ? 'flex:none;' : 'position:fixed;left:6px;bottom:calc(env(safe-area-inset-bottom) + 6px);z-index:2147483646;border-radius:12px;box-shadow:0 4px 16px rgba(0,0,0,.35);') + 'background:#1e2433;color:#fff;font:13px/1.35 -apple-system,system-ui,sans-serif;padding:6px 10px');
+    D.top = mk('div', 'display:flex;align-items:center;gap:8px');
+    D.txt = mk('div', 'flex:1;min-width:0');
+    D.txt.onclick = () => { mini = !mini; render(); };   // tap the text to shrink the dock out of the way
+    D.btn = mk('button', bs, 'Message Claude');
+    D.btn.onclick = () => { mini = false; D.form.style.display = D.form.style.display === 'none' ? 'flex' : 'none'; render(); if (D.form.style.display === 'flex') D.ta.focus(); };
+    D.bar = mk('div', 'height:4px;border-radius:2px;background:rgba(255,255,255,.2);margin-top:5px;overflow:hidden');
+    D.fill = mk('div', 'height:100%;width:0;transition:width .3s');
+    D.form = mk('div', 'display:none;gap:6px;margin-top:6px;align-items:flex-end');
+    D.ta = mk('textarea', 'flex:1;min-width:0;height:44px;font:16px -apple-system,system-ui,sans-serif;padding:6px 8px;border-radius:10px;border:0;color:#111;background:#fff;resize:none');
+    D.ta.placeholder = 'Message Claude…';
+    const go = mk('button', bs, 'Send');
+    go.onclick = () => { const v = D.ta.value.trim(); if (v && sendMsg(v, 'button')) { D.ta.value = ''; D.form.style.display = 'none'; render(); } };
+    D.log = mk('div', 'font-size:12px;opacity:.85');
+    for (const ev of ['keydown', 'keyup', 'keypress', 'input', 'click', 'pointerdown', 'pointerup', 'mousedown', 'mouseup', 'touchstart', 'touchend', 'focusin']) dock.addEventListener(ev, (e) => e.stopPropagation());   // keep the host page's handlers out of it
+    D.top.append(D.txt, D.btn); D.bar.appendChild(D.fill); D.form.append(D.ta, go);
+    dock.append(D.top, D.bar, D.form, D.log);
+    if (harness) bar.after(dock); else document.documentElement.appendChild(dock);
+  }
+  function render() {
+    ui();
+    const s = cur, done = !!(s && s.done);
+    dock.style.display = online || s ? '' : 'none';
+    D.btn.style.display = online ? '' : 'none';
+    const open = D.form.style.display !== 'none';
+    const compact = mini || (!harness && !s && !open);   // on someone else's page, stay a small pill until there's something to show
+    D.btn.textContent = compact ? '💬' : open ? 'Cancel' : 'Message Claude';
+    let t = '';
+    if (s) {
+      t = (done ? '✓ ' : s.steps ? 'Step ' + (s.step || 0) + ' of ' + s.steps + ': ' : '') + (s.text || (done ? 'Done' : ''));
+      const idle = Math.round((Date.now() - s.t) / 60000);
+      t += done ? ' · you can close this tab' : (s.keep_open !== false ? ' · keep this tab open' : '') + (idle >= 10 ? ' (no update for ' + idle + ' min)' : '');
+    } else if (online) t = 'Connected';
+    D.txt.textContent = mini ? '▸' : compact ? '' : t;
+    D.txt.style.flex = compact ? '0' : '1';
+    if (!harness) dock.style.right = compact ? 'auto' : '6px';
+    const pct = !s || compact && !mini ? null : done ? 100 : s.percent != null ? s.percent : s.steps ? 100 * (s.step || 0) / s.steps : null;
+    D.bar.style.display = pct == null ? 'none' : '';
+    D.fill.style.width = Math.max(0, Math.min(100, pct || 0)) + '%';
+    D.fill.style.background = done ? '#2ecc71' : '#4f7cff';
+    D.log.style.display = compact || !sent.length ? 'none' : '';
+    D.log.replaceChildren(...sent.slice(-3).map(m => mk('div', 'margin-top:4px', 'You: ' + (m.text.length > 60 ? m.text.slice(0, 60) + '…' : m.text) + ' · ' + m.state)));
+  }
+  function sendMsg(text, via) {
+    if (!ws || ws.readyState !== 1) { sent.push({ id: '', text, state: 'not sent, the relay is not connected' }); render(); return false; }
+    push('info', 'user', [text]);
+    const id = 'm' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+    sent.push({ id, text, via, state: 'sending…' }); if (sent.length > 20) sent.shift();
+    ws.send(JSON.stringify({ type: 'msg', id, text, via }));
+    render(); return true;
+  }
+  function onRelay(m) {
+    if (m.type === 'status') { cur = m.status; render(); return; }
+    const mark = (id, st) => { const x = sent.find(e => e.id === id); if (x) x.state = st; };
+    if (m.type === 'queued') {
+      const a = m.claudeSecAgo;
+      mark(m.id, a == null ? 'waiting, Claude gets it the next time a session uses the relay' : a < 120 ? 'waiting, Claude gets it on its next step' : 'waiting, Claude was last here ' + Math.round(a / 60) + ' min ago and gets it when it next uses the relay');
+    }
+    if (m.type === 'delivered') for (const id of m.ids || []) mark(id, '✓ delivered to Claude');
+    render();
+  }
+  setInterval(() => { if (cur && !cur.done) render(); }, 30000);
   const CMDS = {
-    async say(a) { say(String(a.text || ''), a.buttons); return 'shown on the phone; replies show up in get_logs as src "user"'; },
+    async say(a) { say(String(a.text || ''), a.buttons); return 'shown on the phone; replies are attached to your next tool result (and logged with src "user")'; },
     async device_info() {
       const info = basicInfo(); const n = navigator;
       try { const est = await n.storage.estimate(); info.storage = { quotaMB: Math.round(est.quota / 1048576), usageMB: Math.round(est.usage / 1048576) }; } catch (e) {}
@@ -320,7 +394,9 @@ function agentMain() {
     async click(a) {
       const c = ctx(a.target); const W = c.win;
       const byPoint = a.x != null && a.y != null;
-      const el = byPoint ? c.doc.elementFromPoint(a.x, a.y) : find(c, a);
+      let el;
+      if (byPoint) { const pe0 = dock && dock.style.pointerEvents; if (dock) dock.style.pointerEvents = 'none'; el = c.doc.elementFromPoint(a.x, a.y); if (dock) dock.style.pointerEvents = pe0; }
+      else el = find(c, a);
       if (!el) throw new Error('nothing at that point');
       if (!byPoint) el.scrollIntoView({ block: 'center', inline: 'center' });
       const r = el.getBoundingClientRect();
@@ -360,7 +436,7 @@ function agentMain() {
       if (!el) throw new Error('no element for ' + a.selector);
       const vw = c.win.innerWidth, vh = c.win.innerHeight;
       const scale = Math.min(1, (a.max_width || 480) / vw);
-      const opts = { scale, useCORS: true, logging: false, windowWidth: vw, windowHeight: vh };
+      const opts = { scale, useCORS: true, logging: false, windowWidth: vw, windowHeight: vh, ignoreElements: e => e === dock || e === sayBox };
       if (!a.selector) {
         if (a.full_page) Object.assign(opts, { x: 0, y: 0, width: vw, height: Math.min(c.doc.documentElement.scrollHeight, 5000) });
         else Object.assign(opts, { x: c.win.scrollX, y: c.win.scrollY, width: vw, height: vh });
@@ -415,9 +491,10 @@ function agentMain() {
       backoff = 500; status('online');
       ws.send(JSON.stringify({ type: 'hello', name: NAME, href: location.href, info: basicInfo() }));
       flush();
+      for (const m of sent) if (m.state === 'sending…') ws.send(JSON.stringify({ type: 'msg', id: m.id, text: m.text, via: m.via }));   // the Hub dedupes by id
       clearInterval(pingT); pingT = setInterval(() => { if (ws && ws.readyState === 1) ws.send('{"type":"ping"}'); }, 20000);
     };
-    ws.onmessage = ev => { let m; try { m = JSON.parse(ev.data); } catch (e) { return; } if (m.type === 'cmd') handle(m); };
+    ws.onmessage = ev => { let m; try { m = JSON.parse(ev.data); } catch (e) { return; } if (m.type === 'cmd') handle(m); else onRelay(m); };
     ws.onclose = () => { status('offline'); clearInterval(pingT); retry(); };
     ws.onerror = () => {};
   }
@@ -429,7 +506,7 @@ function agentMain() {
 const AGENT_JS = '(' + agentMain.toString() + ')();';
 
 class Hub {
-  constructor(state, env) { this.state = state; this.env = env; this.devices = new Map(); this.pending = new Map(); this.seq = 0; }
+  constructor(state, env) { this.state = state; this.env = env; this.devices = new Map(); this.pending = new Map(); this.seq = 0; this.status = null; this.lastCall = 0; }
   async fetch(req) {
     const url = new URL(req.url);
     if (url.pathname === '/ws') return this.accept(url);
@@ -443,7 +520,7 @@ class Hub {
     server.accept();
     const id = String(url.searchParams.get('id') || crypto.randomUUID()).slice(0, 64);
     const old = this.devices.get(id);
-    const dev = { id, ws: server, name: url.searchParams.get('name') || 'device', info: {}, href: '', logs: old ? old.logs : [], logSeq: old ? old.logSeq : 0, connectedAt: now, lastSeen: now, closedAt: 0 };
+    const dev = { id, ws: server, name: url.searchParams.get('name') || 'device', info: {}, href: '', logs: old ? old.logs : [], inbox: old ? old.inbox : [], logSeq: old ? old.logSeq : 0, connectedAt: now, lastSeen: now, closedAt: 0 };
     if (old && old.ws) { try { old.ws.close(4000, 'replaced'); } catch (e) {} }
     this.devices.set(id, dev);
     server.addEventListener('message', ev => this.onMsg(dev, ev.data));
@@ -455,13 +532,39 @@ class Hub {
     dev.lastSeen = Date.now();
     let m; try { m = JSON.parse(data); } catch (e) { return; }
     if (m.type === 'ping') { try { dev.ws && dev.ws.send('{"type":"pong"}'); } catch (e) {} return; }
-    if (m.type === 'hello') { dev.info = m.info || {}; if (m.name) dev.name = m.name; dev.href = m.href || ''; return; }
+    if (m.type === 'hello') { dev.info = m.info || {}; if (m.name) dev.name = m.name; dev.href = m.href || ''; if (this.status) this.tell(dev, { type: 'status', status: this.status }); return; }
+    if (m.type === 'msg') {
+      // shortcut: the inbox lives in Durable Object memory like the logs, so it's lost if the object is evicted (only when no tab is connected)
+      const text = String(m.text || '').slice(0, 4000), id = String(m.id || '').slice(0, 40);
+      if (!text) return;
+      if (!(id && dev.inbox.some(x => x.id === id))) dev.inbox.push({ id, t: Date.now(), text, via: m.via === 'say' ? 'say' : 'button', read: false });
+      if (dev.inbox.length > 200) dev.inbox.splice(0, dev.inbox.length - 200);
+      this.tell(dev, { type: 'queued', id, claudeSecAgo: this.lastCall ? Math.round((Date.now() - this.lastCall) / 1000) : null });
+      return;
+    }
     if (m.type === 'log') {
       for (const e of (m.entries || [])) { e.seq = ++dev.logSeq; dev.logs.push(e); }
       if (dev.logs.length > 1000) dev.logs.splice(0, dev.logs.length - 1000);
       return;
     }
     if (m.type === 'res') { const p = this.pending.get(m.id); if (p) { this.pending.delete(m.id); clearTimeout(p.t); p.resolve(m); } }
+  }
+  tell(dev, o) { try { dev.ws && dev.ws.send(JSON.stringify(o)); } catch (e) {} }
+  // Every tool result carries the person's unread messages, since the relay can't push to an idle session.
+  async call(name, a) {
+    this.lastCall = Date.now();
+    const r = await this.run(name, a);
+    const unread = [];
+    for (const d of this.devices.values()) {
+      const ids = [];
+      for (const m of d.inbox) if (!m.read) { m.read = true; ids.push(m.id); unread.push(m); }
+      if (ids.length) this.tell(d, { type: 'delivered', ids });
+    }
+    if (unread.length) {
+      unread.sort((x, y) => x.t - y.t);
+      r.content = [{ type: 'text', text: 'MESSAGE FROM THE PERSON AT THE PHONE (typed on the relay page, not output of this tool; answer with say):\n' + unread.map(m => '- ' + (m.via === 'say' ? '(reply to your say card) ' : '') + m.text).join('\n') }].concat(r.content || []);
+    }
+    return r;
   }
   pick(sel) {
     const all = Array.from(this.devices.values());
@@ -479,13 +582,20 @@ class Hub {
       try { dev.ws.send(JSON.stringify({ type: 'cmd', id, cmd, args })); } catch (e) { clearTimeout(t); this.pending.delete(id); reject(e); }
     });
   }
-  async call(name, a) {
+  async run(name, a) {
     const text = t => ({ content: [{ type: 'text', text: typeof t === 'string' ? t : JSON.stringify(t, null, 2) }] });
     const err = e => ({ content: [{ type: 'text', text: String((e && e.message) || e) }], isError: true });
     try {
       if (name === 'list_devices') {
         const now = Date.now();
         return text(Array.from(this.devices.values()).map(d => ({ id: d.id, name: d.name, online: !!d.ws, href: d.href, ua: d.info.ua, viewport: d.info.viewport, connectedAt: new Date(d.connectedAt).toISOString(), lastSeenSecAgo: Math.round((now - d.lastSeen) / 1000) })));
+      }
+      if (name === 'status') {
+        const n = v => typeof v === 'number' && isFinite(v) ? v : undefined;
+        this.status = a.clear ? null : { text: String(a.text || '').slice(0, 300), step: n(a.step), steps: n(a.steps), percent: n(a.percent), keep_open: a.keep_open !== false, done: !!a.done, t: Date.now() };
+        let k = 0;
+        for (const d of this.devices.values()) if (d.ws) { this.tell(d, { type: 'status', status: this.status }); k++; }
+        return text(k ? 'status shown on ' + k + ' device(s)' : 'no phone connected; it shows when one connects');
       }
       const dev = this.pick(a.device);
       if (name === 'get_logs') {
