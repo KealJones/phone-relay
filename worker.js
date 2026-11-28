@@ -324,8 +324,8 @@ function agentMain() {
     D.log.replaceChildren(...sent.slice(-3).map(m => mk('div', 'margin-top:4px', 'You: ' + (m.text.length > 60 ? m.text.slice(0, 60) + '…' : m.text) + ' · ' + m.state)));
   }
   function sendMsg(text, via) {
+    push('info', 'user', [text]);   // logged too, so get_logs can still find it if a tool result carrying it gets lost
     if (!ws || ws.readyState !== 1) { sent.push({ id: '', text, state: 'not sent, the relay is not connected' }); render(); return false; }
-    push('info', 'user', [text]);
     const id = 'm' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
     sent.push({ id, text, via, state: 'sending…' }); if (sent.length > 20) sent.shift();
     ws.send(JSON.stringify({ type: 'msg', id, text, via }));
