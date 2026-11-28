@@ -1,13 +1,14 @@
 
 const json = (o, s = 200, h = {}) => new Response(JSON.stringify(o), { status: s, headers: { 'content-type': 'application/json', ...h } });
 
-const INSTRUCTIONS = "Drives a real browser tab on a phone (mobile Safari) through a relay. The phone opens the harness page, which has a full-screen 'stage' iframe. Typical flow: list_devices -> set_html (write a test page) or open_url -> run_js / snapshot / click / type / screenshot -> get_logs. run_js code is the body of an async function; `return` a JSON-able value. You see snapshots, not live video. If the phone locks or Safari is backgrounded the device goes offline until it is foregrounded again. An unexpected page reload after heavy work usually means iOS killed the tab for memory; get_logs flags it. Every session: call status when you start (what you are doing, step 1 of N), again after each step, and with done:true when you finish, so the person knows whether to keep the tab open. Talk to them with say. They can also message you any time with the Message Claude button on the phone; the relay cannot wake you, so their messages are attached to your next tool result, whatever the tool, marked as a message from the person. Read and answer them (say). To wait for one, call get_logs every few seconds.";
+const INSTRUCTIONS = "Drives a real browser tab on a phone (mobile Safari) through a relay. The phone opens the harness page, which has a full-screen 'stage' iframe. Typical flow: list_devices -> set_html (write a test page) or open_url -> run_js / snapshot / click / type / screenshot -> get_logs. run_js code is the body of an async function; `return` a JSON-able value. You see snapshots, not live video. If the phone locks or Safari is backgrounded the device goes offline until it is foregrounded again. An unexpected page reload after heavy work usually means iOS killed the tab for memory; get_logs flags it. Every session: call status when you start (what you are doing, step 1 of N), again after each step, and with done:true when you finish, so the person knows whether to keep the tab open. Talk to them with say. They can also message you any time with the Message Claude button on the phone; the relay cannot wake you, so their messages are attached to your next tool result, whatever the tool, marked as a message from the person. Read and answer them (say). To wait for one, call get_logs every few seconds. If no phone is connected, call page_url and give the person that link to tap; never ask them for a key.";
 
 const DEV = { type: 'string', description: 'Device id or name from list_devices. Defaults to the most recently active online device.' };
 const TGT = { type: 'string', enum: ['auto', 'page', 'frame'], description: '"frame" = the stage iframe (content from set_html/open_url); "page" = the host page itself. "auto" (default) = frame if it holds a same-origin document, else page.' };
 const TMO = { type: 'number', description: 'Max ms to wait for the phone (default 30000, max 280000).' };
 
 const TOOLS = [
+  { name: 'page_url', description: 'The link the person opens on their phone to connect it to the relay (it carries the page key, so only share it with them). Give it to them whenever no device is online.', inputSchema: { type: 'object', properties: {} } },
   { name: 'list_devices', description: 'List phones/tabs connected to the relay (online and recently offline).', inputSchema: { type: 'object', properties: {} } },
   { name: 'device_info', description: 'Real device capabilities: UA, screen, DPR, cores, storage quota, crossOriginIsolated, WebGPU adapter features/limits/info, WebGL renderer.', inputSchema: { type: 'object', properties: { device: DEV, timeout_ms: TMO } } },
   { name: 'run_js', description: 'Run JavaScript on the phone. `code` is the body of an async function: use await freely and `return` a value (JSON-serialized; DOM nodes, typed arrays, Maps and errors are summarized). In scope: `frame` (stage iframe element), `fwin` (its window), `page` (top window). Runs in the target window\'s realm. Note WebGPU objects like adapter.limits need fields copied into a plain object.', inputSchema: { type: 'object', properties: { code: { type: 'string' }, target: TGT, device: DEV, timeout_ms: TMO }, required: ['code'] } },
@@ -24,7 +25,7 @@ const TOOLS = [
 ];
 const FORWARD = new Set(['say', 'device_info', 'run_js', 'snapshot', 'click', 'type', 'screenshot', 'set_html', 'open_url', 'reload']);
 
-async function rpc(m, hub) {
+async function rpc(m, hub, origin) {
   if (m == null || m.id === undefined || m.id === null) return null;
   const ok = result => ({ jsonrpc: '2.0', id: m.id, result });
   switch (m.method) {
@@ -36,7 +37,7 @@ async function rpc(m, hub) {
     case 'tools/call': {
       const p = m.params || {};
       try {
-        const r = await hub.fetch('https://hub/call', { method: 'POST', body: JSON.stringify({ name: p.name, args: p.arguments || {} }) });
+        const r = await hub.fetch('https://hub/call', { method: 'POST', body: JSON.stringify({ name: p.name, args: p.arguments || {}, origin }) });
         return ok(await r.json());
       } catch (e) { return ok({ content: [{ type: 'text', text: 'relay error: ' + e.message }], isError: true }); }
     }
@@ -45,11 +46,12 @@ async function rpc(m, hub) {
 }
 
 async function handleMcp(req, hub) {
+  const origin = new URL(req.url).origin;
   let body;
   try { body = await req.json(); } catch { return json({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'parse error' } }, 400); }
   const batch = Array.isArray(body);
   const out = [];
-  for (const m of (batch ? body : [body])) { const r = await rpc(m, hub); if (r) out.push(r); }
+  for (const m of (batch ? body : [body])) { const r = await rpc(m, hub, origin); if (r) out.push(r); }
   if (!out.length) return new Response(null, { status: 202 });
   return json(batch ? out : out[0]);
 }
@@ -510,7 +512,7 @@ class Hub {
   async fetch(req) {
     const url = new URL(req.url);
     if (url.pathname === '/ws') return this.accept(url);
-    if (url.pathname === '/call') { const { name, args } = await req.json(); return json(await this.call(name, args || {})); }
+    if (url.pathname === '/call') { const { name, args, origin } = await req.json(); if (origin) this.origin = origin; return json(await this.call(name, args || {})); }
     return new Response('not found', { status: 404 });
   }
   accept(url) {
@@ -566,11 +568,12 @@ class Hub {
     }
     return r;
   }
+  pageUrl() { return (this.origin || '') + '/p/' + this.env.PAGE_KEY; }
   pick(sel) {
     const all = Array.from(this.devices.values());
     if (sel) { const d = this.devices.get(sel) || all.find(x => x.name === sel); if (!d) throw new Error('no device "' + sel + '"; call list_devices'); return d; }
     const online = all.filter(d => d.ws).sort((a, b) => b.lastSeen - a.lastSeen);
-    if (!online.length) throw new Error('No device connected. Open the harness page on the phone and keep Safari in the foreground.');
+    if (!online.length) throw new Error('No device connected. Give the person this link to open on their phone and keep Safari in front: ' + this.pageUrl());
     return online[0];
   }
   send(dev, cmd, args, ms) {
@@ -590,6 +593,7 @@ class Hub {
         const now = Date.now();
         return text(Array.from(this.devices.values()).map(d => ({ id: d.id, name: d.name, online: !!d.ws, href: d.href, ua: d.info.ua, viewport: d.info.viewport, connectedAt: new Date(d.connectedAt).toISOString(), lastSeenSecAgo: Math.round((now - d.lastSeen) / 1000) })));
       }
+      if (name === 'page_url') return text(this.pageUrl() + (this.env.MIRROR_ORIGIN && this.origin ? '\nAny page under ' + this.origin + '/ also connects (it mirrors ' + this.env.MIRROR_ORIGIN + ' with the relay attached).' : ''));
       if (name === 'status') {
         const n = v => typeof v === 'number' && isFinite(v) ? v : undefined;
         this.status = a.clear ? null : { text: String(a.text || '').slice(0, 300), step: n(a.step), steps: n(a.steps), percent: n(a.percent), keep_open: a.keep_open !== false, done: !!a.done, t: Date.now() };

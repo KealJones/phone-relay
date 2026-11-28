@@ -2,7 +2,8 @@
 import assert from 'node:assert/strict';
 import { Hub } from './worker.js';
 
-const hub = new Hub({}, {});
+const hub = new Hub({}, { PAGE_KEY: 'pk' });
+hub.origin = 'https://relay.test';
 const fakeWs = () => ({ out: [], send(s) { this.out.push(JSON.parse(s)); } });
 const dev = { id: 'd1', name: 'phone', ws: fakeWs(), info: {}, href: '', logs: [], inbox: [], logSeq: 0, connectedAt: Date.now(), lastSeen: Date.now(), closedAt: 0 };
 hub.devices.set('d1', dev);
@@ -39,4 +40,10 @@ hub.onMsg(dev, JSON.stringify({ type: 'msg', id: 'm4', text: 'again' }));
 hub.onMsg(dev, JSON.stringify({ type: 'msg', id: 'm4', text: 'again' }));
 r = await hub.call('list_devices', {});
 assert.equal(r.content[0].text.match(/again/g).length, 1);
+// the phone link comes from the server, and an empty relay points at it
+r = await hub.call('page_url', {});
+assert.equal(r.content[0].text, 'https://relay.test/p/pk');
+hub.devices.clear();
+r = await hub.call('snapshot', {});
+assert.match(r.content[0].text, /https:\/\/relay\.test\/p\/pk/);
 console.log('ok');

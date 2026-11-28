@@ -13,7 +13,7 @@ One Cloudflare Worker, `worker.js`, with no build step:
 - **`/ws`** is the WebSocket. A Durable Object (`Hub`) keeps the connected tabs, each tab's last 1000 log lines and
   the commands waiting for an answer.
 - **`/mcp/<MCP_KEY>`** is the MCP server (JSON-RPC over POST). Add it as a custom connector. Tools: `list_devices`,
-  `device_info`, `run_js`, `snapshot`, `click`, `type`, `screenshot` (html2canvas), `set_html`, `open_url`,
+  `page_url` (the phone link, so a session can hand it out), `device_info`, `run_js`, `snapshot`, `click`, `type`, `screenshot` (html2canvas), `set_html`, `open_url`,
   `reload`, `say`, `status`, `get_logs`.
 - **`/run.js`** serves `run_js` code as a script, for pages whose CSP blocks eval.
 - **Everything else** mirrors `MIRROR_ORIGIN` (optional) with the agent injected, so your own site runs top-level
