@@ -46,4 +46,9 @@ Then add `https://phone-relay.<you>.workers.dev/mcp/<MCP_KEY>` as a connector. O
 - The page has a **Message Claude** button while it's connected. The relay can't wake an idle session, so messages
   (and `say` replies) wait at the relay and get attached to Claude's next tool result, whatever the tool. The phone
   shows when each one was delivered. They're also logged with `src: "user"`.
-- `node test.mjs` checks the status and message logic.
+- Every tool call shows on the phone as it happens: a dot and a line say what Claude is doing right now (running
+  code, reading the page, waiting on logs) or how long it's been quiet. Tap it for the last 20 steps with timings.
+  The relay only sees tool calls, so thinking or work elsewhere just shows as quiet.
+- A page on the relay's own origin opened in the stage (a mirror page) doesn't start a second connection; the page
+  around it drives it. If another tab takes over the same connection, the old one stops retrying until it's in front.
+- `node test.mjs` checks the status, message and activity logic.

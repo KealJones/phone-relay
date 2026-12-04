@@ -23,6 +23,15 @@ const TOOLS = [
   { name: 'status', description: 'Set the progress strip on the phone page: what you are doing now, step n of m (or percent), and whether to keep the tab open. It stays on screen without blocking the page until you change it. Call it when you start, after each step, and with done:true at the end. Works with no phone connected (shown when one connects).', inputSchema: { type: 'object', properties: { text: { type: 'string', description: 'Current step, short, e.g. "Loading the model"' }, step: { type: 'number' }, steps: { type: 'number', description: 'Total steps' }, percent: { type: 'number', description: '0-100, instead of step/steps' }, keep_open: { type: 'boolean', description: 'Show "keep this tab open" (default true until done)' }, done: { type: 'boolean', description: 'Finished: shows "done, you can close this tab"' }, clear: { type: 'boolean', description: 'Remove the strip' } } } },
   { name: 'get_logs', description: 'Console output, uncaught errors, rejections and lifecycle notes captured on the phone (page and stage). Use `since` with the returned lastSeq to get only new entries.', inputSchema: { type: 'object', properties: { since: { type: 'number' }, limit: { type: 'number', description: 'default 200' }, clear: { type: 'boolean' }, device: DEV } } },
 ];
+// What the phone's activity line says for each tool call, plus a short detail (never what's typed).
+const WHAT = { page_url: 'getting your phone link', list_devices: 'looking for your phone', device_info: 'reading device info', run_js: 'running code', snapshot: 'reading the page', click: 'tapping', type: 'typing', screenshot: 'taking a screenshot', set_html: 'loading a test page', open_url: 'opening a page', reload: 'reloading the tab', say: 'messaging you', status: 'updating progress', get_logs: 'reading logs' };
+function describeCall(name, a) {
+  const d = name === 'run_js' ? String(a.code || '').trim().split('\n')[0]
+    : name === 'click' ? a.text || a.selector || (a.ref != null ? 'ref ' + a.ref : a.x != null ? a.x + ',' + a.y : '')
+    : name === 'type' ? a.selector || (a.ref != null ? 'ref ' + a.ref : '')
+    : name === 'open_url' ? a.url : name === 'say' || name === 'status' ? a.text : '';
+  return { tool: name, what: WHAT[name] || name, detail: String(d || '').slice(0, 120) };
+}
 const FORWARD = new Set(['say', 'device_info', 'run_js', 'snapshot', 'click', 'type', 'screenshot', 'set_html', 'open_url', 'reload']);
 
 async function rpc(m, hub, origin) {
@@ -68,7 +77,7 @@ html,body{margin:0;height:100%;background:var(--bg);color:var(--fg);font:14px -a
 body{display:flex;flex-direction:column}
 #bar{display:flex;align-items:center;gap:8px;padding:calc(env(safe-area-inset-top) + 6px) 12px 6px;background:var(--bar);font-size:12px}
 #dot{width:9px;height:9px;border-radius:50%;background:#999;flex:none}
-#dot.online{background:#2ecc71}#dot.connecting{background:#f1c40f}#dot.offline{background:#e74c3c}
+#dot.online{background:#2ecc71}#dot.connecting{background:#f1c40f}#dot.offline,#dot.replaced{background:#e74c3c}
 #nm{color:var(--mut)}
 #wake{margin-left:auto;font:inherit;padding:4px 10px;border-radius:12px;border:1px solid var(--mut);background:none;color:inherit}
 #idle{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;color:var(--mut);text-align:center;padding:24px}
@@ -83,7 +92,7 @@ body{display:flex;flex-direction:column}
   var q = new URLSearchParams(location.search);
   window.__prStatus = function(s, name){
     document.getElementById('dot').className = s;
-    document.getElementById('st').textContent = s === 'online' ? 'connected' : s === 'connecting' ? 'connecting…' : 'offline, retrying';
+    document.getElementById('st').textContent = s === 'online' ? 'connected' : s === 'connecting' ? 'connecting…' : s === 'replaced' ? 'another tab took over; bring this one to the front to reconnect' : 'offline, retrying';
     document.getElementById('nm').textContent = name || '';
   };
   var want = false, b = document.getElementById('wake');
@@ -102,6 +111,9 @@ body{display:flex;flex-direction:column}
 
 function agentMain() {
   if (window.__phoneRelay) return; window.__phoneRelay = true;
+  // A mirror page opened in the stage would start a second agent with the same device id (same localStorage and
+  // sessionStorage as the page around it), and the two knock each other off the relay forever. Let the outer one drive.
+  try { if (window.parent !== window && window.parent.__phoneRelay) { if (window.parent.__prHook) window.parent.__prHook(window); return; } } catch (e) {}
   const me = document.currentScript;
   const src = new URL(me.src);
   const K = src.searchParams.get('k');
@@ -275,7 +287,8 @@ function agentMain() {
 
   // Dock: progress strip set by the status tool, plus a Message Claude box. Messages queue at the relay and ride along
   // with Claude's next tool call (the relay can't wake an idle session).
-  let dock = null, D = {}, online = false, mini = false, cur = null, harness = false;
+  let dock = null, D = {}, online = false, mini = false, cur = null, harness = false, compactNow = false;
+  let acts = [], skew = 0, histOpen = false, pulse = null;
   const sent = [];
   const mk = (tag, css, txt) => { const e = document.createElement(tag); if (css) e.style.cssText = css; if (txt) e.textContent = txt; return e; };
   function ui() {
@@ -286,6 +299,10 @@ function agentMain() {
     D.top = mk('div', 'display:flex;align-items:center;gap:8px');
     D.txt = mk('div', 'flex:1;min-width:0');
     D.txt.onclick = () => { mini = !mini; render(); };   // tap the text to shrink the dock out of the way
+    D.dot = mk('span', 'width:10px;height:10px;border-radius:50%;flex:none;background:#888');
+    D.act = mk('div', 'font-size:12px;margin-top:4px');
+    D.hist = mk('div', 'display:none;font:11px/1.35 ui-monospace,Menlo,monospace;margin-top:4px;max-height:40vh;overflow:auto');
+    D.dot.onclick = D.act.onclick = () => { mini = false; histOpen = !histOpen; render(); };   // tap to see each recent step
     D.btn = mk('button', bs, 'Message Claude');
     D.btn.onclick = () => { mini = false; D.form.style.display = D.form.style.display === 'none' ? 'flex' : 'none'; render(); if (D.form.style.display === 'flex') D.ta.focus(); };
     D.bar = mk('div', 'height:4px;border-radius:2px;background:rgba(255,255,255,.2);margin-top:5px;overflow:hidden');
@@ -297,8 +314,8 @@ function agentMain() {
     go.onclick = () => { const v = D.ta.value.trim(); if (v && sendMsg(v, 'button')) { D.ta.value = ''; D.form.style.display = 'none'; render(); } };
     D.log = mk('div', 'font-size:12px;opacity:.85');
     for (const ev of ['keydown', 'keyup', 'keypress', 'input', 'click', 'pointerdown', 'pointerup', 'mousedown', 'mouseup', 'touchstart', 'touchend', 'focusin']) dock.addEventListener(ev, (e) => e.stopPropagation());   // keep the host page's handlers out of it
-    D.top.append(D.txt, D.btn); D.bar.appendChild(D.fill); D.form.append(D.ta, go);
-    dock.append(D.top, D.bar, D.form, D.log);
+    D.top.append(D.dot, D.txt, D.btn); D.bar.appendChild(D.fill); D.form.append(D.ta, go);
+    dock.append(D.top, D.act, D.hist, D.bar, D.form, D.log);
     if (harness) bar.after(dock); else document.documentElement.appendChild(dock);
   }
   function render() {
@@ -307,7 +324,7 @@ function agentMain() {
     dock.style.display = online || s ? '' : 'none';
     D.btn.style.display = online ? '' : 'none';
     const open = D.form.style.display !== 'none';
-    const compact = mini || (!harness && !s && !open);   // on someone else's page, stay a small pill until there's something to show
+    const compact = compactNow = mini || (!harness && !s && !open && !histOpen);   // on someone else's page, stay a small pill until there's something to show
     D.btn.textContent = compact ? '💬' : open ? 'Cancel' : 'Message Claude';
     let t = '';
     if (s) {
@@ -324,6 +341,35 @@ function agentMain() {
     D.fill.style.background = done ? '#2ecc71' : '#4f7cff';
     D.log.style.display = compact || !sent.length ? 'none' : '';
     D.log.replaceChildren(...sent.slice(-3).map(m => mk('div', 'margin-top:4px', 'You: ' + (m.text.length > 60 ? m.text.slice(0, 60) + '…' : m.text) + ' · ' + m.state)));
+    renderHist(); renderAct();
+  }
+  // Activity line: what Claude's tool calls show. The relay can't see thinking or chat, so a quiet relay just says so.
+  function renderAct() {
+    if (!dock) return;
+    const now = Date.now() - skew, a = acts[acts.length - 1];
+    const ago = x => x < 60 ? x + 's' : Math.round(x / 60) + ' min';
+    let t = '', col = '#888';
+    if (online && !a) t = 'Claude hasn’t used the relay yet';
+    else if (online) {
+      const x = Math.max(0, Math.round((now - a.t - (a.state === 'running' ? 0 : a.ms)) / 1000));
+      if (a.state === 'running') { t = 'Claude is ' + a.what + '… ' + ago(x); col = '#2ecc71'; }
+      else if (x < 120) { t = 'Claude was ' + a.what + ', ' + ago(x) + ' ago'; col = x < 30 ? '#2ecc71' : '#f1c40f'; }
+      else t = 'Quiet for ' + ago(x) + ': Claude is thinking, busy elsewhere, or done';
+    }
+    D.dot.style.background = col;
+    const run = !!(online && a && a.state === 'running');
+    if (run && !pulse && D.dot.animate) pulse = D.dot.animate([{ opacity: 1 }, { opacity: 0.25 }], { duration: 600, iterations: Infinity, direction: 'alternate' });
+    if (!run && pulse) { pulse.cancel(); pulse = null; }
+    D.act.textContent = t + (t && acts.length ? (histOpen ? '  ▾ hide steps' : '  ▸ steps') : '');
+    D.act.style.display = compactNow || !t ? 'none' : '';
+  }
+  function renderHist() {
+    D.hist.style.display = histOpen && !compactNow ? '' : 'none';
+    if (!histOpen) return;
+    const clock = t => new Date(t + skew).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit', second: '2-digit' });
+    const dur = ms => ms < 1000 ? ms + 'ms' : (ms / 1000).toFixed(1) + 's';
+    D.hist.replaceChildren(...(acts.length ? acts.slice().reverse().map(x => mk('div', 'padding:3px 0;border-top:1px solid rgba(255,255,255,.12);white-space:pre-wrap;word-break:break-word',
+      clock(x.t) + '  ' + x.what + (x.n > 1 ? ' ×' + x.n : '') + (x.state === 'running' ? '  …' : x.state === 'error' ? '  ✗ failed' : '  ✓ ' + dur(x.ms)) + (x.detail ? '\n' + x.detail : ''))) : [mk('div', '', 'No steps yet.')]));
   }
   function sendMsg(text, via) {
     push('info', 'user', [text]);   // logged too, so get_logs can still find it if a tool result carrying it gets lost
@@ -335,6 +381,7 @@ function agentMain() {
   }
   function onRelay(m) {
     if (m.type === 'status') { cur = m.status; render(); return; }
+    if (m.type === 'acts') { acts = m.acts || []; skew = Date.now() - (m.now || Date.now()); render(); return; }
     const mark = (id, st) => { const x = sent.find(e => e.id === id); if (x) x.state = st; };
     if (m.type === 'queued') {
       const a = m.claudeSecAgo;
@@ -344,6 +391,7 @@ function agentMain() {
     render();
   }
   setInterval(() => { if (cur && !cur.done) render(); }, 30000);
+  setInterval(renderAct, 1000);
   const CMDS = {
     async say(a) { say(String(a.text || ''), a.buttons); return 'shown on the phone; replies are attached to your next tool result (and logged with src "user")'; },
     async device_info() {
@@ -497,7 +545,7 @@ function agentMain() {
       clearInterval(pingT); pingT = setInterval(() => { if (ws && ws.readyState === 1) ws.send('{"type":"ping"}'); }, 20000);
     };
     ws.onmessage = ev => { let m; try { m = JSON.parse(ev.data); } catch (e) { return; } if (m.type === 'cmd') handle(m); else onRelay(m); };
-    ws.onclose = () => { status('offline'); clearInterval(pingT); retry(); };
+    ws.onclose = e => { clearInterval(pingT); if (e.code === 4000) return status('replaced'); status('offline'); retry(); };   // 4000: another tab with this id took over; retrying would knock it off
     ws.onerror = () => {};
   }
   function retry() { clearTimeout(retryT); retryT = setTimeout(connect, backoff); backoff = Math.min(backoff * 2, 10000); }
@@ -508,7 +556,7 @@ function agentMain() {
 const AGENT_JS = '(' + agentMain.toString() + ')();';
 
 class Hub {
-  constructor(state, env) { this.state = state; this.env = env; this.devices = new Map(); this.pending = new Map(); this.seq = 0; this.status = null; this.lastCall = 0; }
+  constructor(state, env) { this.state = state; this.env = env; this.devices = new Map(); this.pending = new Map(); this.seq = 0; this.status = null; this.lastCall = 0; this.acts = []; }
   async fetch(req) {
     const url = new URL(req.url);
     if (url.pathname === '/ws') return this.accept(url);
@@ -534,7 +582,7 @@ class Hub {
     dev.lastSeen = Date.now();
     let m; try { m = JSON.parse(data); } catch (e) { return; }
     if (m.type === 'ping') { try { dev.ws && dev.ws.send('{"type":"pong"}'); } catch (e) {} return; }
-    if (m.type === 'hello') { dev.info = m.info || {}; if (m.name) dev.name = m.name; dev.href = m.href || ''; if (this.status) this.tell(dev, { type: 'status', status: this.status }); return; }
+    if (m.type === 'hello') { dev.info = m.info || {}; if (m.name) dev.name = m.name; dev.href = m.href || ''; if (this.status) this.tell(dev, { type: 'status', status: this.status }); this.tell(dev, this.actsMsg()); return; }
     if (m.type === 'msg') {
       // shortcut: the inbox lives in Durable Object memory like the logs, so it's lost if the object is evicted (only when no tab is connected)
       const text = String(m.text || '').slice(0, 4000), id = String(m.id || '').slice(0, 40);
@@ -552,10 +600,24 @@ class Hub {
     if (m.type === 'res') { const p = this.pending.get(m.id); if (p) { this.pending.delete(m.id); clearTimeout(p.t); p.resolve(m); } }
   }
   tell(dev, o) { try { dev.ws && dev.ws.send(JSON.stringify(o)); } catch (e) {} }
+  // Recent tool calls, so the phone can show whether Claude is mid-step, was just here, or has gone quiet.
+  // The relay only sees tool calls: thinking or work outside the relay looks like silence.
+  actsMsg() { return { type: 'acts', now: Date.now(), acts: this.acts.slice(-20) }; }
+  showActs() { const m = this.actsMsg(); for (const d of this.devices.values()) this.tell(d, m); }
   // Every tool result carries the person's unread messages, since the relay can't push to an idle session.
   async call(name, a) {
     this.lastCall = Date.now();
-    const r = await this.run(name, a);
+    const c = describeCall(name, a), prev = this.acts.at(-1);
+    let act;
+    if (prev && prev.state !== 'running' && prev.tool === c.tool && prev.detail === c.detail) { act = prev; act.n = (act.n || 1) + 1; }   // polling get_logs etc. shows as one line
+    else { act = c; this.acts.push(act); if (this.acts.length > 50) this.acts.shift(); }
+    Object.assign(act, { t: this.lastCall, state: 'running', ms: 0 });
+    this.showActs();
+    let r;
+    try { r = await this.run(name, a); } finally {
+      act.ms = Date.now() - act.t; act.state = !r ? 'error' : r.isError ? 'error' : 'ok';
+      this.showActs();
+    }
     const unread = [];
     for (const d of this.devices.values()) {
       const ids = [];
